@@ -1,0 +1,174 @@
+# Builds Element on GitHub's build machines, on every push:
+#   - elementd         Linux daemon
+#   - element-qt       Linux wallet
+#   - element-qt.exe   Windows wallet (one self-contained file)
+# Boost, Berkeley DB, OpenSSL and miniupnpc are linked in, so the Linux files
+# run on Ubuntu 22.04 and newer (the wallet also needs the system's Qt 5).
+# The files are on the run's page under "Artifacts".
+
+name: Build
+
+on:
+  push:
+    paths-ignore: [ '**.md', 'doc/**' ]
+  pull_request:
+    paths-ignore: [ '**.md', 'doc/**' ]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (daemon + Qt)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config bsdmainutils \
+            libboost-system-dev libboost-filesystem-dev libboost-program-options-dev \
+            libboost-thread-dev libboost-chrono-dev libssl-dev libdb5.3++-dev libminiupnpc-dev \
+            qtbase5-dev qttools5-dev qttools5-dev-tools libprotobuf-dev protobuf-compiler libqrencode-dev
+
+      - name: Configure
+        run: |
+          # The linker takes the first folder that has a library. This one holds
+          # only the static versions, so these get linked in.
+          mkdir -p static-libs
+          L=/usr/lib/x86_64-linux-gnu
+          ln -s $L/libboost_{system,filesystem,program_options,thread,chrono}.a $L/libdb_cxx*.a \
+            $L/libssl.a $L/libcrypto.a $L/libminiupnpc.a static-libs/
+          ./autogen.sh
+          ./configure --with-incompatible-bdb --with-gui=qt5 --disable-tests LDFLAGS="-L$PWD/static-libs"
+
+      - name: Build
+        run: |
+          make -j"$(nproc)" 2>&1 | tee build.log
+          test "${PIPESTATUS[0]}" -eq 0
+          strip src/elementd src/qt/element-qt
+
+      - name: Report compiler errors
+        if: failure()
+        run: grep -E "error:|undefined reference|cannot find" build.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done || true
+
+      - name: Check the binaries
+        run: |
+          ldd src/elementd
+          if ldd src/elementd src/qt/element-qt | grep -Ei 'boost|libdb_|libssl|miniupnpc'; then
+            echo "these shared libraries should have been linked in"; exit 1
+          fi
+          # Start the daemon with an empty folder and ask it something
+          mkdir -p t && printf 'rpcuser=u\nrpcpassword=p\n' > t/Element.conf
+          ./src/elementd -datadir="$PWD/t" -connect=127.0.0.1:1 > t.out 2>&1 &
+          sleep 10
+          ./src/elementd -datadir="$PWD/t" getinfo
+          ./src/elementd -datadir="$PWD/t" stop
+          wait
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: element-linux-x86_64
+          path: |
+            src/elementd
+            src/qt/element-qt
+
+  windows:
+    name: Windows (Qt)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make
+            git
+            diffutils
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-qt5-static
+            mingw-w64-ucrt-x86_64-cmake
+
+      - uses: actions/cache@v4
+        id: depcache
+        with:
+          path: |
+            ${{ runner.temp }}/bdb-install
+            ${{ runner.temp }}/qrencode
+          key: windows-deps-ucrt64-bdb5.3.28-qrencode4.1.1-v1
+
+      # Berkeley DB 5.3 (Sleepycat license), the same version the Linux builds
+      # use, so wallets are interchangeable. MSYS2 only ships 6.x (AGPL, DLL).
+      - name: Build static Berkeley DB 5.3.28
+        if: steps.depcache.outputs.cache-hit != 'true'
+        run: |
+          T="$(cygpath -u "$RUNNER_TEMP")"
+          git clone --depth 1 --branch v5.3.28 https://github.com/berkeleydb/libdb.git "$T/bdb"
+          cd "$T/bdb"
+          # Rename a function that clashes with a GCC built-in
+          sed -i 's/__atomic_compare_exchange/__atomic_compare_exchange_db/g' src/dbinc/atomic.h
+          cd build_unix
+          export CFLAGS="-O2 -std=gnu17 -Wno-incompatible-pointer-types -Wno-int-conversion -Wno-implicit-function-declaration"
+          export CXXFLAGS="-O2"
+          ../dist/configure --host=x86_64-w64-mingw32 --build=x86_64-w64-mingw32 \
+            --enable-mingw --enable-cxx --disable-shared --disable-replication \
+            --prefix="$T/bdb-install"
+          make -j"$(nproc)" libdb.a libdb_cxx.a
+          make install_lib install_include
+
+      # MSYS2 only ships qrencode as a DLL
+      - name: Build static libqrencode
+        if: steps.depcache.outputs.cache-hit != 'true'
+        run: |
+          T="$(cygpath -u "$RUNNER_TEMP")"
+          git clone --depth 1 --branch v4.1.1 https://github.com/fukuchi/libqrencode.git "$T/libqrencode"
+          cmake -S "$T/libqrencode" -B "$T/qrbuild" -G "MSYS Makefiles" \
+            -DBUILD_SHARED_LIBS=OFF -DWITH_TOOLS=NO -DWITH_TESTS=NO -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$T/qrencode"
+          cmake --build "$T/qrbuild" -j"$(nproc)"
+          cmake --install "$T/qrbuild"
+
+      - name: Build element-qt.exe
+        run: |
+          QR="$(cygpath -m "$RUNNER_TEMP/qrencode")"
+          BDB="$(cygpath -m "$RUNNER_TEMP/bdb-install")"
+          /ucrt64/qt5-static/bin/qmake USE_SYSTEM_DEPS=1 USE_UPNP=1 USE_QRCODE=1 \
+            "CONFIG+=release" "CONFIG-=debug_and_release" \
+            "BOOST_LIB_SUFFIX=-mt" "BOOST_THREAD_LIB_SUFFIX=-mt" \
+            "BDB_INCLUDE_PATH=$BDB/include" "BDB_LIB_PATH=$BDB/lib" \
+            "QRENCODE_INCLUDE_PATH=$QR/include" "QRENCODE_LIB_PATH=$QR/lib" Element-qt.pro
+          make -k -j2 2>&1 | tee build.log
+          test "${PIPESTATUS[0]}" -eq 0
+          mkdir -p out && cp "$(find . -iname 'element-qt.exe' | head -1)" out/element-qt.exe
+          strip out/element-qt.exe
+
+      - name: Report compiler errors
+        if: failure()
+        run: grep -E "error:|undefined reference|cannot find|No rule" build.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done || true
+
+      - name: Check the binary is self-contained
+        run: |
+          ldd out/element-qt.exe
+          if ldd out/element-qt.exe | grep '=>' | grep -vi '/c/windows/'; then
+            echo "element-qt.exe depends on non-system DLLs (listed above)"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: element-qt-windows-x86_64
+          path: out/element-qt.exe
