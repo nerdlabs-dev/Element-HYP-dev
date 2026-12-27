@@ -389,6 +389,11 @@ bool CheckStakeKernelHash(unsigned int nBits, const CBlock& blockFrom, unsigned 
 				nTimeBlockFrom, nTxPrevOffset, nTxPrevTime, prevout.n, nTryTime,
 				hashProofOfStake.ToString().c_str());
 		}
+
+		// Stop at the first hit. Carrying on moved the starting time (nTimeTx)
+		// forward again on every further hit, so a wallet that hit more than once
+		// in a round made a block too far in the future, which every node rejects.
+		break;
 	}
 	mapHashedBlocks.clear();
 	mapHashedBlocks[nBestHeight] = GetTime(); //store a time stamp of when we last hashed on this block

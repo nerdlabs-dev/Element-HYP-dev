@@ -53,21 +53,88 @@ Value getpeerinfo(const Array& params, bool fHelp)
         Object obj;
 
         obj.push_back(Pair("addr", stats.addrName));
+        if (!stats.addrLocal.empty())
+            obj.push_back(Pair("addrlocal", stats.addrLocal));
         obj.push_back(Pair("services", strprintf("%08llx", stats.nServices)));
         obj.push_back(Pair("lastsend", (boost::int64_t)stats.nLastSend));
         obj.push_back(Pair("lastrecv", (boost::int64_t)stats.nLastRecv));
         obj.push_back(Pair("conntime", (boost::int64_t)stats.nTimeConnected));
+        obj.push_back(Pair("pingtime", stats.dPingTime));
+        if (stats.dMinPing > 0.0)
+            obj.push_back(Pair("minping", stats.dMinPing));
+        if (stats.dPingWait > 0.0)
+            obj.push_back(Pair("pingwait", stats.dPingWait));
         obj.push_back(Pair("version", stats.nVersion));
         obj.push_back(Pair("subver", stats.strSubVer));
         obj.push_back(Pair("inbound", stats.fInbound));
         obj.push_back(Pair("releasetime", (boost::int64_t)stats.nReleaseTime));
         obj.push_back(Pair("startingheight", stats.nStartingHeight));
+        // Highest block this peer is known to have: its starting height,
+        // raised by every block it sends or announces to us
+        obj.push_back(Pair("currentheight", stats.nKnownHeight));
+        obj.push_back(Pair("syncnode", stats.fSyncNode));
+        obj.push_back(Pair("bytessent", (boost::int64_t)stats.nSendBytes));
+        obj.push_back(Pair("bytesrecv", (boost::int64_t)stats.nRecvBytes));
         obj.push_back(Pair("banscore", stats.nMisbehavior));
 
         ret.push_back(obj);
     }
 
     return ret;
+}
+
+Value getnettotals(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() > 0)
+        throw runtime_error(
+            "getnettotals\n"
+            "Returns information about network traffic since startup: total bytes\n"
+            "received and sent over all peers, and the current time in milliseconds.");
+
+    Object obj;
+    obj.push_back(Pair("totalbytesrecv", (boost::int64_t)CNode::GetTotalBytesRecv()));
+    obj.push_back(Pair("totalbytessent", (boost::int64_t)CNode::GetTotalBytesSent()));
+    obj.push_back(Pair("timemillis", (boost::int64_t)GetTimeMillis()));
+    return obj;
+}
+
+Value ping(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() != 0)
+        throw runtime_error(
+            "ping\n"
+            "Requests that a ping be sent to all other nodes, to measure ping time.\n"
+            "Results are in getpeerinfo: pingtime, minping and pingwait, in seconds.");
+
+    LOCK(cs_vNodes);
+    BOOST_FOREACH(CNode* pnode, vNodes)
+        pnode->fPingQueued = true;
+    return Value::null;
+}
+
+Value disconnectnode(const Array& params, bool fHelp)
+{
+    if (fHelp || params.size() != 1)
+        throw runtime_error(
+            "disconnectnode <node>\n"
+            "Disconnects from a connected peer. <node> is its address as getpeerinfo\n"
+            "shows it (\"addr\"), or just its IP address.");
+
+    string strNode = params[0].get_str();
+    bool fFound = false;
+    {
+        LOCK(cs_vNodes);
+        BOOST_FOREACH(CNode* pnode, vNodes)
+            if (pnode->addrName == strNode || pnode->addr.ToStringIPPort() == strNode ||
+                pnode->addr.ToStringIP() == strNode)
+            {
+                pnode->fDisconnect = true;
+                fFound = true;
+            }
+    }
+    if (!fFound)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Node not found in connected nodes");
+    return Value::null;
 }
 
 Value addnode(const Array& params, bool fHelp)
@@ -168,6 +235,7 @@ Value getaddednodeinfo(const Array& params, bool fHelp)
             obj.push_back(Pair("connected", false));
             Array addresses;
             obj.push_back(Pair("addresses", addresses));
+            ret.push_back(obj);
         }
     }
 

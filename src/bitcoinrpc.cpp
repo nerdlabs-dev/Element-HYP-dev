@@ -31,6 +31,22 @@
 using namespace std;
 using namespace boost;
 using namespace boost::asio;
+
+// Boost.Asio renames: io_service became io_context (1.66), sockets hand out an
+// executor instead of an io_service (1.70), and the old names are gone in 1.87
+#include <boost/version.hpp>
+#if BOOST_VERSION >= 106600
+typedef boost::asio::io_context asio_context_t;
+static const int ASIO_MAX_LISTEN = boost::asio::socket_base::max_listen_connections;
+#else
+typedef boost::asio::io_service asio_context_t;
+static const int ASIO_MAX_LISTEN = boost::asio::socket_base::max_connections;
+#endif
+#if BOOST_VERSION >= 107000
+#define ASIO_GET_CONTEXT(object) (object).get_executor()
+#else
+#define ASIO_GET_CONTEXT(object) (object).get_io_service()
+#endif
 using namespace json_spirit;
 
 void ThreadRPCServer2(void* parg);
@@ -202,6 +218,11 @@ static const CRPCCommand vRPCCommands[] =
     { "getblockcount",          &getblockcount,          true,   false },
     { "getconnectioncount",     &getconnectioncount,     true,   false },
     { "getpeerinfo",            &getpeerinfo,            true,   false },
+    { "getnettotals",           &getnettotals,           true,   false },
+    { "ping",                   &ping,                   true,   false },
+    { "disconnectnode",         &disconnectnode,         true,   false },
+    { "getstakinginfo",         &getstakinginfo,         true,   false },
+    { "getnetworkhashps",       &getnetworkhashps,       true,   false },
     { "getdifficulty",          &getdifficulty,          true,   false },
     { "getgenerate",            &getgenerate,            true,   false },
     { "getinfo",                &getinfo,                true,   false },
@@ -539,11 +560,23 @@ void ErrorReply(std::ostream& stream, const Object& objError, const Value& id)
 
 bool ClientAllowed(const boost::asio::ip::address& address)
 {
-    // Make sure that IPv4-compatible and IPv4-mapped IPv6 addresses are treated as IPv4 addresses
-    if (address.is_v6()
-     && (address.to_v6().is_v4_compatible()
-      || address.to_v6().is_v4_mapped()))
-        return ClientAllowed(address.to_v6().to_v4());
+    // Make sure that IPv4-compatible and IPv4-mapped IPv6 addresses are treated as IPv4 addresses.
+    // Read from the raw bytes, since Boost keeps renaming the helpers for this.
+    if (address.is_v6())
+    {
+        asio::ip::address_v6::bytes_type b = address.to_v6().to_bytes();
+        bool fZero = true;
+        for (int i = 0; i < 10; i++)
+            fZero = fZero && b[i] == 0;
+        bool fMapped = fZero && b[10] == 0xff && b[11] == 0xff;
+        bool fCompatible = fZero && b[10] == 0 && b[11] == 0 &&
+                           !(b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] <= 1);
+        if (fMapped || fCompatible)
+        {
+            asio::ip::address_v4::bytes_type b4 = {{ b[12], b[13], b[14], b[15] }};
+            return ClientAllowed(asio::ip::address_v4(b4));
+        }
+    }
 
 	std::string ipv4addr = address.to_string();
 
@@ -551,7 +584,7 @@ bool ClientAllowed(const boost::asio::ip::address& address)
      || address == asio::ip::address_v6::loopback()
      || (address.is_v4()
          // Check whether IPv4 addresses match 127.0.0.0/8 (loopback subnet)
-      && (address.to_v4().to_ulong() & 0xff000000) == 0x7f000000))
+      && address.to_v4().to_bytes()[0] == 127))
         return true;
 
     const string strAddress = address.to_string();
@@ -594,15 +627,22 @@ public:
     }
     bool connect(const std::string& server, const std::string& port)
     {
-        ip::tcp::resolver resolver(stream.get_io_service());
+        ip::tcp::resolver resolver(ASIO_GET_CONTEXT(stream));
+#if BOOST_VERSION >= 106600
+        ip::tcp::resolver::results_type results = resolver.resolve(server, port);
+        ip::tcp::resolver::results_type::const_iterator endpoint_iterator = results.begin(), end = results.end();
+#else
         ip::tcp::resolver::query query(server.c_str(), port.c_str());
         ip::tcp::resolver::iterator endpoint_iterator = resolver.resolve(query);
         ip::tcp::resolver::iterator end;
+#endif
         boost::system::error_code error = asio::error::host_not_found;
         while (error && endpoint_iterator != end)
         {
             stream.lowest_layer().close();
-            stream.lowest_layer().connect(*endpoint_iterator++, error);
+            ip::tcp::endpoint endpoint = *endpoint_iterator;
+            ++endpoint_iterator;
+            stream.lowest_layer().connect(endpoint, error);
         }
         if (error)
             return false;
@@ -629,11 +669,13 @@ template <typename Protocol>
 class AcceptedConnectionImpl : public AcceptedConnection
 {
 public:
+    // ioContext: an io_service, or with Boost 1.70+ an executor
+    template <typename IoContext>
     AcceptedConnectionImpl(
-            asio::io_service& io_service,
+            IoContext&& ioContext,
             ssl::context &context,
             bool fUseSSL) :
-        sslStream(io_service, context),
+        sslStream(ioContext, context),
         _d(sslStream, fUseSSL),
         _stream(_d)
     {
@@ -700,7 +742,7 @@ static void RPCListen(boost::shared_ptr< basic_socket_acceptor<Protocol, SocketA
                    const bool fUseSSL)
 {
     // Accept connection
-    AcceptedConnectionImpl<Protocol>* conn = new AcceptedConnectionImpl<Protocol>(acceptor->get_io_service(), context, fUseSSL);
+    AcceptedConnectionImpl<Protocol>* conn = new AcceptedConnectionImpl<Protocol>(ASIO_GET_CONTEXT(*acceptor), context, fUseSSL);
 
     acceptor->async_accept(
             conn->sslStream.lowest_layer(),
@@ -790,25 +832,25 @@ void ThreadRPCServer2(void* parg)
 
     const bool fUseSSL = GetBoolArg("-rpcssl");
 
-    asio::io_service io_service;
+    asio_context_t io_service;
 
-    ssl::context context(io_service, ssl::context::sslv23);
+    ssl::context context(ssl::context::sslv23);
     if (fUseSSL)
     {
         context.set_options(ssl::context::no_sslv2);
 
         filesystem::path pathCertFile(GetArg("-rpcsslcertificatechainfile", "server.cert"));
-        if (!pathCertFile.is_complete()) pathCertFile = filesystem::path(GetDataDir()) / pathCertFile;
+        if (!pathCertFile.is_absolute()) pathCertFile = filesystem::path(GetDataDir()) / pathCertFile;
         if (filesystem::exists(pathCertFile)) context.use_certificate_chain_file(pathCertFile.string());
         else printf("ThreadRPCServer ERROR: missing server certificate file %s\n", pathCertFile.string().c_str());
 
         filesystem::path pathPKFile(GetArg("-rpcsslprivatekeyfile", "server.pem"));
-        if (!pathPKFile.is_complete()) pathPKFile = filesystem::path(GetDataDir()) / pathPKFile;
+        if (!pathPKFile.is_absolute()) pathPKFile = filesystem::path(GetDataDir()) / pathPKFile;
         if (filesystem::exists(pathPKFile)) context.use_private_key_file(pathPKFile.string(), ssl::context::pem);
         else printf("ThreadRPCServer ERROR: missing server private key file %s\n", pathPKFile.string().c_str());
 
         string strCiphers = GetArg("-rpcsslciphers", "TLSv1+HIGH:!SSLv2:!aNULL:!eNULL:!AH:!3DES:@STRENGTH");
-        SSL_CTX_set_cipher_list(context.impl(), strCiphers.c_str());
+        SSL_CTX_set_cipher_list(context.native_handle(), strCiphers.c_str());
     }
 
     // Try a dual IPv6/IPv4 socket, falling back to separate IPv4 and IPv6 sockets
@@ -831,7 +873,7 @@ void ThreadRPCServer2(void* parg)
         acceptor->set_option(boost::asio::ip::v6_only(loopback), v6_only_error);
 
         acceptor->bind(endpoint);
-        acceptor->listen(socket_base::max_connections);
+        acceptor->listen(ASIO_MAX_LISTEN);
 
         RPCListen(acceptor, context, fUseSSL);
         // Cancel outstanding listen-requests for this acceptor when shutting down
@@ -857,7 +899,7 @@ void ThreadRPCServer2(void* parg)
             acceptor->open(endpoint.protocol());
             acceptor->set_option(boost::asio::ip::tcp::acceptor::reuse_address(true));
             acceptor->bind(endpoint);
-            acceptor->listen(socket_base::max_connections);
+            acceptor->listen(ASIO_MAX_LISTEN);
 
             RPCListen(acceptor, context, fUseSSL);
             // Cancel outstanding listen-requests for this acceptor when shutting down
@@ -1101,8 +1143,8 @@ Object CallRPC(const string& strMethod, const Array& params)
 
     // Connect to localhost
     bool fUseSSL = GetBoolArg("-rpcssl");
-    asio::io_service io_service;
-    ssl::context context(io_service, ssl::context::sslv23);
+    asio_context_t io_service;
+    ssl::context context(ssl::context::sslv23);
     context.set_options(ssl::context::no_sslv2);
     asio::ssl::stream<asio::ip::tcp::socket> sslStream(io_service, context);
     SSLIOStreamDevice<asio::ip::tcp> d(sslStream, fUseSSL);
@@ -1223,17 +1265,17 @@ Array RPCConvertValues(const std::string &strMethod, const std::vector<std::stri
     if (strMethod == "signrawtransaction"     && n > 2) ConvertTo<Array>(params[2], true);
 	if (strMethod == "setstakesplitthreshold" && n > 0) ConvertTo<int>(params[0]);
 	if (strMethod == "disablestake" 		  && n > 0) ConvertTo<bool>(params[0]);
-	if (strMethod == "disablestake" 		  && n > 2) ConvertTo<double>(params[3]);
+	if (strMethod == "disablestake" 		  && n > 3) ConvertTo<double>(params[3]);
     if (strMethod == "rescanfromblock"        && n > 0) ConvertTo<int>(params[0]);
 	if (strMethod == "ccselect"               && n > 1) ConvertTo<int>(params[1]);
 	if (strMethod == "ccreturnchange"         && n > 0)	ConvertTo<bool>(params[0]);
 	if (strMethod == "ccsend"                 && n > 1) ConvertTo<int>(params[1]);
         if (strMethod == "ccsend"                 && n > 2) ConvertTo<int>(params[2]);
-	if (strMethod == "sendalert"              && n > 1) ConvertTo<int>(params[2]);
-	if (strMethod == "sendalert"              && n > 1) ConvertTo<int>(params[3]);
-	if (strMethod == "sendalert"              && n > 1) ConvertTo<int>(params[4]);
-	if (strMethod == "sendalert"              && n > 1) ConvertTo<int>(params[5]);
-	if (strMethod == "sendalert"              && n > 1) ConvertTo<int>(params[6]);
+	if (strMethod == "sendalert"              && n > 2) ConvertTo<int>(params[2]);
+	if (strMethod == "sendalert"              && n > 3) ConvertTo<int>(params[3]);
+	if (strMethod == "sendalert"              && n > 4) ConvertTo<int>(params[4]);
+	if (strMethod == "sendalert"              && n > 5) ConvertTo<int>(params[5]);
+	if (strMethod == "sendalert"              && n > 6) ConvertTo<int>(params[6]);
 	if (strMethod == "sendalert"              && n > 7) ConvertTo<int>(params[7]);
 	if (strMethod == "strictprotocol"         && n > 0) ConvertTo<bool>(params[0]);
 	if (strMethod == "strictincoming"         && n > 0) ConvertTo<bool>(params[0]);

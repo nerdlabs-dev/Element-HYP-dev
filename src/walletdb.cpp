@@ -6,6 +6,7 @@
 #include "walletdb.h"
 #include "wallet.h"
 #include <boost/filesystem.hpp>
+#include <boost/version.hpp>
 
 using namespace std;
 using namespace boost;
@@ -637,10 +638,10 @@ bool BackupWallet(const CWallet& wallet, const string& strDest)
                     pathDest /= wallet.strWalletFile;
 
                 try {
-#if BOOST_VERSION >= 104000
-                    filesystem::copy_file(pathSrc, pathDest, filesystem::copy_option::overwrite_if_exists);
+#if BOOST_VERSION >= 107400
+                    filesystem::copy_file(pathSrc, pathDest, filesystem::copy_options::overwrite_existing);
 #else
-                    filesystem::copy_file(pathSrc, pathDest);
+                    filesystem::copy_file(pathSrc, pathDest, filesystem::copy_option::overwrite_if_exists);
 #endif
                     printf("copied wallet.dat to %s\n", pathDest.string().c_str());
                     return true;

@@ -6,6 +6,12 @@ static const int MODEL_UPDATE_DELAY = 2000; //update every 5 seconds
 static const int MINTING_UPDATE_DELAY = 5000; //update every 5 seconds
 static const int TXTABLE_UPDATE_DELAY = 30000; //update every 30 seconds
 
+/* Block height display refresh in the debug window, in milliseconds */
+static const int LIVE_HEIGHT_DELAY = 250;
+/* Sync time-left estimate: recompute every 5 seconds, averaging the download rate over the last 3 minutes */
+static const int SYNC_ESTIMATE_DELAY = 5000;
+static const int SYNC_ESTIMATE_WINDOW_MS = 3 * 60 * 1000;
+
 /* AskPassphraseDialog -- Maximum passphrase length */
 static const int MAX_PASSPHRASE_SIZE = 1024;
 

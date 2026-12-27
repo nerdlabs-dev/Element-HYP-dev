@@ -157,7 +157,7 @@ Value bip38decrypt(const Array& params, bool fHelp)
     uint256 privKey;
     bool fCompressed;
     if (!BIP38_Decrypt(strPassphrase, strKey, privKey, fCompressed))
-        throw JSONRPCError(RPC_WALLET_ERROR, "Failed To Decrypt");
+        throw JSONRPCError(RPC_WALLET_ERROR, "Failed to decrypt: wrong passphrase, or not a valid key encrypted by Element");
 
     Object result;
     result.push_back(Pair("privatekey", HexStr(privKey)));

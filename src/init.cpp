@@ -12,10 +12,12 @@
 #include "checkpoints.h"
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
-#include <boost/filesystem/convenience.hpp>
 #include <boost/interprocess/sync/file_lock.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <openssl/crypto.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #ifndef WIN32
 #include <signal.h>
@@ -148,7 +150,7 @@ std::string HelpMessage()
     strUsage += "  -gen                   " + _("Generate coins") + "\n";
     strUsage += "  -gen=0                 " + _("Don't generate coins") + "\n";
     strUsage += "  -datadir=<dir>         " + _("Specify data directory") + "\n";
-    strUsage += "  -dbcache=<n>           " + _("Set database cache size in megabytes (default: 25)") + "\n";
+    strUsage += "  -dbcache=<n>           " + _("Set database cache size in megabytes (default: 100)") + "\n";
     strUsage += "  -dblogsize=<n>         " + _("Set database disk log size in megabytes (default: 100)") + "\n";
     strUsage += "  -timeout=<n>           " + _("Specify connection timeout in milliseconds (default: 5000)") + "\n";
     strUsage += "  -proxy=<ip:port>       " + _("Connect through socks proxy") + "\n";
@@ -172,6 +174,7 @@ std::string HelpMessage()
     strUsage += "  -bantime=<n>           " + _("Number of seconds to keep misbehaving peers from reconnecting (default: 86400)") + "\n";
     strUsage += "  -maxreceivebuffer=<n>  " + _("Maximum per-connection receive buffer, <n>*1000 bytes (default: 5000)") + "\n";
     strUsage += "  -maxsendbuffer=<n>     " + _("Maximum per-connection send buffer, <n>*1000 bytes (default: 1000)") + "\n";
+    strUsage += "  -blockbatchsize=<n>    " + _("Number of blocks to send a syncing peer per request, 1-5000 (default: 1000)") + "\n";
     strUsage += "  -stakeaddress=<address>" + _("Restrict the wallet to only stake inputs from one address") + "\n";
 	strUsage += "  -strictprotocol=<n>     " + _("Only connect to peers using the same protocol version. Warning this will cause low peer count.") + "\n";
 #ifdef USE_UPNP
@@ -235,6 +238,12 @@ std::string HelpMessage()
 bool AppInit2()
 {
     // ********************************************************* Step 1: setup
+#if defined(__GLIBC__)
+    // glibc gives each thread its own memory pool (up to 8 per CPU core) and
+    // rarely hands them back; with ~20 threads that can hold hundreds of MB.
+    // One shared pool, as Bitcoin Core does.
+    mallopt(M_ARENA_MAX, 1);
+#endif
 #ifdef _MSC_VER
     // Turn off Microsoft heap dump noise
     _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
@@ -570,6 +579,12 @@ bool AppInit2()
     // AddOneShot(string(""));
 
     // ********************************************************* Step 7: load blockchain
+
+    {
+        std::string strBlockFileError;
+        if (!MigrateBlockFiles(strBlockFileError))
+            return InitError(strBlockFileError);
+    }
 
     if (!bitdb.Open(GetDataDir()))
     {

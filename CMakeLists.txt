@@ -144,6 +144,8 @@ add_executable(Element
         src/qt/qvaluecombobox.h
         src/qt/rpcconsole.cpp
         src/qt/rpcconsole.h
+        src/qt/trafficgraphwidget.cpp
+        src/qt/trafficgraphwidget.h
         src/qt/resources.cpp
         src/qt/resources.h
         src/qt/scicon.cpp

@@ -4,15 +4,135 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <map>
+#include <string.h>
 
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
 #include <openssl/ecdsa.h>
-#endif
-
 #include <openssl/obj_mac.h>
 
 #include "key.h"
 #include "bignum.h"
+
+// Read r and s from a DER-ish ECDSA signature the way Bitcoin does
+// (ecdsa_signature_parse_der_lax, from libsecp256k1's contrib): lengths and
+// tags are checked only as far as needed to find the two numbers, leading
+// zeroes are skipped, and anything after them is ignored. A number longer
+// than 32 bytes gives r = s = 0, which never verifies. Returns false only if
+// the two numbers can't be found at all.
+static bool ParseDERSignatureLax(const std::vector<unsigned char>& vchSig, unsigned char *r32, unsigned char *s32)
+{
+    const unsigned char *input = vchSig.empty() ? NULL : &vchSig[0];
+    size_t inputlen = vchSig.size();
+    size_t rpos, rlen, spos, slen;
+    size_t pos = 0;
+    size_t lenbyte;
+    bool fOverflow = false;
+
+    memset(r32, 0, 32);
+    memset(s32, 0, 32);
+
+    // Sequence tag byte
+    if (pos == inputlen || input[pos] != 0x30)
+        return false;
+    pos++;
+
+    // Sequence length bytes
+    if (pos == inputlen)
+        return false;
+    lenbyte = input[pos++];
+    if (lenbyte & 0x80) {
+        lenbyte -= 0x80;
+        if (lenbyte > inputlen - pos)
+            return false;
+        pos += lenbyte;
+    }
+
+    // Integer tag byte for R
+    if (pos == inputlen || input[pos] != 0x02)
+        return false;
+    pos++;
+
+    // Integer length for R
+    if (pos == inputlen)
+        return false;
+    lenbyte = input[pos++];
+    if (lenbyte & 0x80) {
+        lenbyte -= 0x80;
+        if (lenbyte > inputlen - pos)
+            return false;
+        while (lenbyte > 0 && input[pos] == 0) {
+            pos++;
+            lenbyte--;
+        }
+        if (lenbyte >= sizeof(size_t))
+            return false;
+        rlen = 0;
+        while (lenbyte > 0) {
+            rlen = (rlen << 8) + input[pos];
+            pos++;
+            lenbyte--;
+        }
+    } else {
+        rlen = lenbyte;
+    }
+    if (rlen > inputlen - pos)
+        return false;
+    rpos = pos;
+    pos += rlen;
+
+    // Integer tag byte for S
+    if (pos == inputlen || input[pos] != 0x02)
+        return false;
+    pos++;
+
+    // Integer length for S
+    if (pos == inputlen)
+        return false;
+    lenbyte = input[pos++];
+    if (lenbyte & 0x80) {
+        lenbyte -= 0x80;
+        if (lenbyte > inputlen - pos)
+            return false;
+        while (lenbyte > 0 && input[pos] == 0) {
+            pos++;
+            lenbyte--;
+        }
+        if (lenbyte >= sizeof(size_t))
+            return false;
+        slen = 0;
+        while (lenbyte > 0) {
+            slen = (slen << 8) + input[pos];
+            pos++;
+            lenbyte--;
+        }
+    } else {
+        slen = lenbyte;
+    }
+    if (slen > inputlen - pos)
+        return false;
+    spos = pos;
+
+    // Ignore leading zeroes in R and S
+    while (rlen > 0 && input[rpos] == 0) {
+        rlen--;
+        rpos++;
+    }
+    while (slen > 0 && input[spos] == 0) {
+        slen--;
+        spos++;
+    }
+
+    // Copy R and S, right-aligned in 32 bytes
+    if (rlen > 32 || slen > 32)
+        fOverflow = true;
+    if (!fOverflow) {
+        memcpy(r32 + 32 - rlen, input + rpos, rlen);
+        memcpy(s32 + 32 - slen, input + spos, slen);
+    } else {
+        memset(r32, 0, 32);   // an invalid signature, not a parse failure
+        memset(s32, 0, 32);
+    }
+    return true;
+}
 
 // Generate a private key from just the secret parameter
 int EC_KEY_regenerate_key(EC_KEY *eckey, BIGNUM *priv_key)
@@ -109,7 +229,7 @@ int ECDSA_SIG_recover_key_GFp(EC_KEY *eckey, ECDSA_SIG *ecsig, const unsigned ch
     if (!BN_bin2bn(msg, msglen, e)) { ret=-1; goto err; }
     if (8*msglen > n) BN_rshift(e, e, 8-(n & 7));
     zero = BN_CTX_get(ctx);
-    if (!BN_zero(zero)) { ret=-1; goto err; }
+    BN_zero(zero);   // returns nothing since OpenSSL 1.1
     if (!BN_mod_sub(e, zero, e, order, ctx)) { ret=-1; goto err; }
     rr = BN_CTX_get(ctx);
     if (!BN_mod_inverse(rr, sig_r, order, ctx)) { ret=-1; goto err; }
@@ -162,6 +282,7 @@ CKey::CKey(const CKey& b)
     if (pkey == NULL)
         throw key_error("CKey::CKey(const CKey&) : EC_KEY_dup failed");
     fSet = b.fSet;
+    fCompressedPubKey = b.fCompressedPubKey;
 }
 
 CKey& CKey::operator=(const CKey& b)
@@ -169,6 +290,7 @@ CKey& CKey::operator=(const CKey& b)
     if (!EC_KEY_copy(pkey, b.pkey))
         throw key_error("CKey::operator=(const CKey&) : EC_KEY_copy failed");
     fSet = b.fSet;
+    fCompressedPubKey = b.fCompressedPubKey;
     return (*this);
 }
 
@@ -251,9 +373,9 @@ CSecret CKey::GetSecret(bool &fCompressed) const
     CSecret vchRet;
     vchRet.resize(32);
     const BIGNUM *bn = EC_KEY_get0_private_key(pkey);
-    int nBytes = BN_num_bytes(bn);
     if (bn == NULL)
         throw key_error("CKey::GetSecret() : EC_KEY_get0_private_key failed");
+    int nBytes = BN_num_bytes(bn);
     int n=BN_bn2bin(bn,&vchRet[32 - nBytes]);
     if (n != nBytes)
         throw key_error("CKey::GetSecret(): BN_bn2bin failed");
@@ -275,37 +397,25 @@ CPrivKey CKey::GetPrivKey() const
 
 uint256 CKey::GetPrivKey_256() const
 {
+    // The secret is big-endian, uint256 is little-endian in memory
     bool fCompressed;
-    CSecret pk = GetSecret(fCompressed);
-    const BIGNUM* big = EC_KEY_get0_private_key(pkey);
-    void* vp = (void*)big;
-    CBigNum* bnPriv = (CBigNum*)vp;
-
-    return bnPriv->getuint256();
+    CSecret secret = GetSecret(fCompressed);
+    uint256 n;
+    for (unsigned int i = 0; i < 32; i++)
+        n.begin()[i] = secret[31 - i];
+    return n;
 }
 
 bool CKey::SetPrivKey_Raw(const uint256& privKey, bool fCompressed)
 {
-    CBigNum bnPrivKey(privKey);
-    void* vp = (void*)&bnPrivKey;
-    BIGNUM* bn = (BIGNUM*)vp;
-
-    EC_KEY_free(pkey);
-    pkey = EC_KEY_new_by_curve_name(NID_secp256k1);
-    if (pkey == NULL)
-        throw key_error("CKey::SetSecret() : EC_KEY_new_by_curve_name failed");
-    if (bn == NULL)
-        throw key_error("CKey::SetSecret() : BN_bin2bn failed");
-    if (!EC_KEY_regenerate_key(pkey,bn))
-    {
-        BN_clear_free(bn);
-        throw key_error("CKey::SetSecret() : EC_KEY_regenerate_key failed");
-    }
-    BN_clear_free(bn);
-    fSet = true;
-    if (fCompressed || fCompressedPubKey)
-        SetCompressedPubKey();
-    return true;
+    // The secret is big-endian, uint256 is little-endian in memory
+    uint256 n = privKey;
+    CSecret secret(32);
+    for (unsigned int i = 0; i < 32; i++)
+        secret[i] = n.begin()[31 - i];
+    // Start clean: SetSecret() keeps an earlier key's compressed flag
+    fCompressedPubKey = false;
+    return SetSecret(secret, fCompressed);
 }
 
 bool CKey::SetPubKey(const CPubKey& vchPubKey)
@@ -446,56 +556,40 @@ bool CKey::SetCompactSignature(uint256 hash, const std::vector<unsigned char>& v
     return false;
 }
 
-bool CKey::Verify(uint256 hash, const std::vector<unsigned char>& vchSigParam)
+bool CKey::Verify(uint256 hash, const std::vector<unsigned char>& vchSig)
 {
-	// Prevent the problem described here: https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2015-July/009697.html
-    // by removing the extra length bytes
-    std::vector<unsigned char> vchSig(vchSigParam.begin(), vchSigParam.end());
-    if (int(vchSig.size()) > 1 && vchSig[1] & 0x80)
-    {
-        unsigned char nLengthBytes = vchSig[1] & 0x7f;
-		
-		if (int(vchSig.size()) < 2 + nLengthBytes)
-            return false;
-
-        if (nLengthBytes > 4)
-        {
-            unsigned char nExtraBytes = nLengthBytes - 4;
-            for (unsigned char i = 0; i < nExtraBytes; i++)
-                if (vchSig[2 + i])
-                    return false;
-            vchSig.erase(vchSig.begin() + 2, vchSig.begin() + 2 + nExtraBytes);
-            vchSig[1] = 0x80 | (nLengthBytes - nExtraBytes);
-        }
-    }
-	if (vchSig.empty())
+    // OpenSSL 1.0.1k and later reject signatures that aren't encoded in strict
+    // DER, but signatures in blocks don't have to be, and wallets built on older
+    // OpenSSL accept them. Checking them strictly would let one such signature
+    // split new wallets from old ones (as in Bitcoin's CVE-2014-8275). So read
+    // r and s with the same lenient parser Bitcoin uses, and verify those.
+    unsigned char r32[32], s32[32];
+    if (!ParseDERSignatureLax(vchSig, r32, s32))
         return false;
-
-    // New versions of OpenSSL will reject non-canonical DER signatures. de/re-serialize first.
-    unsigned char *norm_der = NULL;
-    ECDSA_SIG *norm_sig = ECDSA_SIG_new();
-    const unsigned char* sigptr = &vchSig[0];
-    assert(norm_sig);
-    if (d2i_ECDSA_SIG(&norm_sig, &sigptr, vchSig.size()) == NULL)
+    ECDSA_SIG *sig = ECDSA_SIG_new();
+    if (sig == NULL)
+        return false;
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+    BIGNUM *r = BN_bin2bn(r32, 32, NULL);
+    BIGNUM *s = BN_bin2bn(s32, 32, NULL);
+    if (r == NULL || s == NULL || !ECDSA_SIG_set0(sig, r, s))
     {
-        /* As of OpenSSL 1.0.0p d2i_ECDSA_SIG frees and nulls the pointer on
-         * error. But OpenSSL's own use of this function redundantly frees the
-         * result. As ECDSA_SIG_free(NULL) is a no-op, and in the absence of a
-         * clear contract for the function behaving the same way is more
-         * conservative.
-         */
-        ECDSA_SIG_free(norm_sig);
+        BN_free(r);
+        BN_free(s);
+        ECDSA_SIG_free(sig);
         return false;
     }
-    int derlen = i2d_ECDSA_SIG(norm_sig, &norm_der);
-    ECDSA_SIG_free(norm_sig);
-    if (derlen <= 0)
+#else
+    if (!BN_bin2bn(r32, 32, sig->r) || !BN_bin2bn(s32, 32, sig->s))
+    {
+        ECDSA_SIG_free(sig);
         return false;
-
+    }
+#endif
     // -1 = error, 0 = bad sig, 1 = good
-    bool ret = ECDSA_verify(0, (unsigned char*)&hash, sizeof(hash), norm_der, derlen, pkey) == 1;
-    OPENSSL_free(norm_der);
-    return ret;
+    bool fOk = ECDSA_do_verify((unsigned char*)&hash, sizeof(hash), sig, pkey) == 1;
+    ECDSA_SIG_free(sig);
+    return fOk;
 }
 
 bool CKey::VerifyCompact(uint256 hash, const std::vector<unsigned char>& vchSig)

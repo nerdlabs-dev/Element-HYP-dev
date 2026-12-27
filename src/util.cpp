@@ -1121,7 +1121,7 @@ const boost::filesystem::path &GetDataDir(bool fNetSpecific)
 boost::filesystem::path GetConfigFile()
 {
     boost::filesystem::path pathConfigFile(GetArg("-conf", "Element.conf"));
-    if (!pathConfigFile.is_complete()) pathConfigFile = GetDataDir(false) / pathConfigFile;
+    if (!pathConfigFile.is_absolute()) pathConfigFile = GetDataDir(false) / pathConfigFile;
     return pathConfigFile;
 }
 
@@ -1152,7 +1152,7 @@ void ReadConfigFile(map<string, string>& mapSettingsRet,
 boost::filesystem::path GetPidFile()
 {
     boost::filesystem::path pathPidFile(GetArg("-pid", "Elementd.pid"));
-    if (!pathPidFile.is_complete()) pathPidFile = GetDataDir() / pathPidFile;
+    if (!pathPidFile.is_absolute()) pathPidFile = GetDataDir() / pathPidFile;
     return pathPidFile;
 }
 
@@ -1384,4 +1384,24 @@ bool NewThread(void(*pfn)(void*), void* parg)
         return false;
     }
     return true;
+}
+
+#if defined(WIN32)
+#include <malloc.h>     // _heapmin
+#elif defined(__GLIBC__)
+#include <malloc.h>     // malloc_trim
+#elif defined(MAC_OSX)
+#include <malloc/malloc.h>
+#endif
+
+void ReleaseFreeMemory()
+{
+#if defined(WIN32)
+    _heapmin();                              // the C runtime's heap
+    HeapCompact(GetProcessHeap(), 0);        // and the process heap
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#elif defined(MAC_OSX)
+    malloc_zone_pressure_relief(NULL, 0);
+#endif
 }

@@ -75,7 +75,7 @@ void ProposalsDialog::UpdateTable()
             else
                 nHeightTally = nBestHeight;
 
-            CVoteTally tally = FindBlockByHeight(nHeightTally)->tally;
+            CVoteTally tally = FindBlockByHeight(nHeightTally)->GetTally();
             CVoteSummary summary;
             bool fTallySet = true;
             if (!tally.GetSummary(proposal.GetHash(), summary))

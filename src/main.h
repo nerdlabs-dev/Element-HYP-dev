@@ -13,8 +13,12 @@
 #include "hashblock.h"
 #include "votetally.h"
 #include "voteproposalmanager.h"
+#include <atomic>
 #include <iostream>
 #include <list>
+#include <memory>
+
+#include <boost/filesystem/path.hpp>
 
 class CWallet;
 class CBlock;
@@ -36,6 +40,29 @@ static const unsigned int MAX_BLOCK_SIZE_GEN = MAX_BLOCK_SIZE/2;
 static const unsigned int MAX_BLOCK_SIGOPS = MAX_BLOCK_SIZE/50;
 static const unsigned int MAX_ORPHAN_TRANSACTIONS = MAX_BLOCK_SIZE/100;
 static const unsigned int MAX_INV_SZ = 30000;
+/** Most orphan blocks (parent not known yet) kept in memory */
+static const unsigned int MAX_ORPHAN_BLOCKS = 4000;
+/** Start a new blkNNNN.dat file once the current one reaches this size (25 MiB).
+ *  Existing larger files keep working; only where new blocks go changes. */
+static const unsigned int MAX_BLOCKFILE_SIZE = 25 * 1024 * 1024;
+/** Default number of blocks announced per getblocks request (-blockbatchsize) */
+static const int DEFAULT_BLOCK_BATCH_SIZE = 1000;
+/** Default -dbcache, in megabytes */
+static const int DEFAULT_DB_CACHE_MB = 100;
+/** Seconds without a new block (while a peer is ahead of us) before sync asks again */
+static const int64 SYNC_STALL_TIMEOUT = 60;
+/** Stall watchdog firings in a row (at the same height) before switching to another sync peer */
+static const int SYNC_STALLS_BEFORE_SWITCH = 2;
+/** Peers within this many blocks of the agreed height all count as tall enough to sync from */
+static const int SYNC_HEIGHT_SLACK = 1000;
+/** Move off a sync peer that has run out of blocks when another peer is at least this far ahead */
+static const int SYNC_SWITCH_MARGIN = 100;
+/** While we are this many blocks behind the height our peers agree on, we
+ *  don't hand out blocks (getblocks), so our own download goes faster */
+static const int CATCHING_UP_BLOCKS = 144;
+/** An announcement of at least this many blocks from the sync peer is a
+ *  download batch (the answer to getblocks), not news of a new block */
+static const unsigned int SYNC_PREFETCH_MIN_BATCH = 10;
 static const int64 MIN_TX_FEE = .00001 * COIN;
 static const int64 MIN_RELAY_TX_FEE = .00001 * COIN;
 static const int64 MAX_MONEY = 60000000 * COIN;
@@ -67,7 +94,7 @@ inline int64 GetClockDrift(int64 nTime)
 	else
 		return 60;
 }
-static const int64 MAX_TIME_SINCE_BEST_BLOCK = 10; // how many seconds to wait before sending next PushGetBlocks()
+static const int64 MIN_GETBLOCKS_RETRY = 10; // seconds before asking the same peer for the same blocks again
 extern CScript COINBASE_FLAGS;
 extern CCriticalSection cs_main;
 extern std::map<uint256, CBlockIndex*> mapBlockIndex;
@@ -78,7 +105,11 @@ extern unsigned int nStakeMinAge;
 extern unsigned int nStakeMinAgeV2;
 extern int nCoinbaseMaturity;
 extern int nBestHeight;
-extern CBigNum bnBestChainTrust;
+// Copies of the tip's height and time that other threads and the GUI can read
+// at any moment without waiting for cs_main
+extern std::atomic<int> nBestHeightUI;
+extern std::atomic<int64> nBestTimeUI;
+extern uint256 nBestChainTrust;
 extern CBigNum bnBestInvalidTrust;
 extern uint256 hashBestChain;
 extern CBlockIndex* pindexBest;
@@ -124,6 +155,10 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock, std::string& strErr);
 bool CheckDiskSpace(uint64 nAdditionalBytes=0);
 FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszMode="rb");
 FILE* AppendBlockFile(unsigned int& nFileRet);
+boost::filesystem::path GetBlockFileDir();
+boost::filesystem::path BlockFilePath(unsigned int nFile);
+/** Create the block file directory and move block files from older versions into it */
+bool MigrateBlockFiles(std::string& strError);
 bool LoadBlockIndex(bool fAllowNew=true);
 void PrintBlockTree();
 CBlockIndex* FindBlockByHeight(int nHeight);
@@ -1092,7 +1127,7 @@ public:
     CBlockIndex* pnext;
     unsigned int nFile;
     unsigned int nBlockPos;
-    CBigNum bnChainTrust; // ppcoin: trust score of block chain
+    uint256 nChainTrust; // ppcoin: trust score of block chain; in-memory only
     int nHeight;
 
     int64 nMint;
@@ -1114,8 +1149,9 @@ public:
     unsigned int nStakeTime;
     uint256 hashProofOfStake;
 
-    //Voting
-    CVoteTally tally;
+    // Voting. Allocated only for blocks that have a tally: none on mainnet before
+    // VOTING_START, where an empty one in every block cost about 100 bytes each.
+    std::shared_ptr<CVoteTally> ptally;
 
     // block header
     int nVersion;
@@ -1132,7 +1168,7 @@ public:
         nFile = 0;
         nBlockPos = 0;
         nHeight = 0;
-        bnChainTrust = 0;
+        nChainTrust = 0;
         nMint = 0;
         nMoneySupply = 0;
         nFlags = 0;
@@ -1141,7 +1177,7 @@ public:
         hashProofOfStake = 0;
         prevoutStake.SetNull();
         nStakeTime = 0;
-        tally.SetNull();
+        ptally.reset();
 
         nVersion       = 0;
         hashMerkleRoot = 0;
@@ -1158,14 +1194,14 @@ public:
         nFile = nFileIn;
         nBlockPos = nBlockPosIn;
         nHeight = 0;
-        bnChainTrust = 0;
+        nChainTrust = 0;
         nMint = 0;
         nMoneySupply = 0;
         nFlags = 0;
         nStakeModifier = 0;
         nStakeModifierChecksum = 0;
         hashProofOfStake = 0;
-        tally.SetNull();
+        ptally.reset();
         if (block.IsProofOfStake())
         {
             SetProofOfStake();
@@ -1209,6 +1245,24 @@ public:
     }
 
     CBigNum GetBlockTrust() const;
+
+    CVoteTally GetTally() const
+    {
+        return ptally ? *ptally : CVoteTally();
+    }
+
+    /** The tally to change in place; creates it if there is none yet */
+    CVoteTally& EditTally()
+    {
+        if (!ptally)
+            ptally = std::make_shared<CVoteTally>();
+        return *ptally;
+    }
+
+    void SetTally(const CVoteTally& tallyIn)
+    {
+        ptally = std::make_shared<CVoteTally>(tallyIn);
+    }
 
     bool IsInMainChain() const
     {
@@ -1374,7 +1428,7 @@ public:
 
         if (this->nVersion >= CBlock::VOTING_VERSION) {
             if (fTestNet || nHeight >= (int)VOTING_START)
-                READWRITE(tally);
+                READWRITE(const_cast<CDiskBlockIndex*>(this)->EditTally());
         }
     )
 
@@ -1459,6 +1513,12 @@ public:
     bool IsNull()
     {
         return vHave.empty();
+    }
+
+    /** Put a block in front of the list: the first block the peer should look for */
+    void PushFront(const uint256& hashBlock)
+    {
+        vHave.insert(vHave.begin(), hashBlock);
     }
 
     void Set(const CBlockIndex* pindex)

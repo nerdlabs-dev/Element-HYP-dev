@@ -2152,11 +2152,11 @@ Value disablestake(const Array& params, bool fHelp)
 		std::string strArg = params[2].get_str();
 		double dUserNumber = params[3].get_real();
 		
-		if(strType == "diff" || "weight")
+		if(strType == "diff" || strType == "weight")
 			pwalletMain->strDisableType = strType;
 		else
 			 throw runtime_error("type is not valid");
-		if(strArg == ">" || "<")
+		if(strArg == ">" || strArg == "<")
 			pwalletMain->strDisableArg = strArg;
 		else
 			 throw runtime_error("argument is not valid");

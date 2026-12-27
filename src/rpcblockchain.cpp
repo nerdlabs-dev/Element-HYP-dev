@@ -233,13 +233,7 @@ Value getblockbynumber(const Array& params, bool fHelp)
         throw runtime_error("Block number out of range.");
 
     CBlock block;
-    CBlockIndex* pblockindex = mapBlockIndex[hashBestChain];
-    while (pblockindex->nHeight > nHeight)
-        pblockindex = pblockindex->pprev;
-
-    uint256 hash = *pblockindex->phashBlock;
-
-    pblockindex = mapBlockIndex[hash];
+    CBlockIndex* pblockindex = FindBlockByHeight(nHeight);
     block.ReadFromDisk(pblockindex, true);
 
     return blockToJSON(block, pblockindex, params.size() > 1 ? params[1].get_bool() : false);
@@ -248,13 +242,15 @@ Value getblockbynumber(const Array& params, bool fHelp)
 // presstab Element
 Value exportdifficulty(const Array& params, bool fHelp)
 {
-    if (fHelp || params.size() < 1 || params.size() > 2)
+    if (fHelp || params.size() != 2)
         throw runtime_error(
-            "export difficulty <interval> <directory>\n"
+            "exportdifficulty <interval> <directory>\n"
             "interval will give difficulty for every Xth block\n"
             "directory is the location to export the csv: C:\\example.csv)");
 	
-	int nInterval = params[0].get_int();		
+	int nInterval = params[0].get_int();
+	if (nInterval < 1)
+		throw JSONRPCError(RPC_INVALID_PARAMETER, "interval must be at least 1");
 	std::string strDir = params[1].get_str();
     
 	ofstream File; 
@@ -278,14 +274,16 @@ Value listblocks(const Array& params, bool fHelp)
         throw runtime_error(
             "<listblocks> <highest height> <# of blocks to display>\n"
             "list basic information about a range of blocks\n");
-    unsigned int nTopBlock = params[0].get_int();
-    unsigned int nRange = params[1].get_int();
+    int nTopBlock = params[0].get_int();
+    int nRange = params[1].get_int();
+    if (nTopBlock < 0 || nTopBlock > nBestHeight)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Block number out of range.");
     Array arrRet;
 
-    for(unsigned int i = 0; i < nRange; i++) 
+    for(int i = 0; i < nRange && i <= nTopBlock; i++) 
     {
         Object blk;
-        unsigned int nBlockNumber = nTopBlock - i;
+        int nBlockNumber = nTopBlock - i;
         CBlockIndex* pindex = FindBlockByHeight(nBlockNumber);
         blk.push_back(Pair("height", pindex->nHeight));
         blk.push_back(Pair("hash", pindex->GetBlockHash().GetHex()));
@@ -404,7 +402,7 @@ Value getproposalstatus(const Array& params, bool fHelp)
     else
         nHeightTally = nBestHeight;
 
-    CVoteTally tally = FindBlockByHeight(nHeightTally)->tally;
+    CVoteTally tally = FindBlockByHeight(nHeightTally)->GetTally();
     CVoteSummary summary;
     if (!tally.GetSummary(proposal.GetHash(), summary))
         throw JSONRPCError(RPC_DATABASE_ERROR, "failed to find proposal in vote tally");

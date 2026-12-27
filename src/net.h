@@ -5,6 +5,7 @@
 #ifndef BITCOIN_NET_H
 #define BITCOIN_NET_H
 
+#include <atomic>
 #include <deque>
 #include <boost/array.hpp>
 #include <boost/foreach.hpp>
@@ -42,6 +43,20 @@ bool BindListenPort(const CService &bindAddr, std::string& strError=REF(std::str
 void StartNode(void* parg);
 bool StopNode();
 
+/** Seconds between latency-measuring pings to each peer */
+static const int PING_INTERVAL = 2 * 60;
+
+/** Block sync: the one peer we download the chain from (see StartSync in net.cpp) */
+bool IsSyncNode(const CNode* pnode);
+/** Stop syncing from this peer and don't pick it again for nSeconds */
+void ReleaseSyncNode(CNode* pnode, int64 nSeconds);
+/** The chain height our peers agree on (-1 if there are none) */
+int GetBestPeerHeight();
+/** Outbound peers tell us the address they see us at; adopt it once enough agree */
+bool LearnLocalFromPeer(CNode *pnode);
+/** True while we're well behind the height our peers agree on */
+extern std::atomic<bool> fCatchingUp;
+
 enum
 {
     LOCAL_NONE,   // unknown
@@ -49,6 +64,7 @@ enum
     LOCAL_BIND,   // address explicit bound to
     LOCAL_UPNP,   // address reported by UPnP
     LOCAL_HTTP,   // address reported by whatismyip.com and similar
+    LOCAL_PEER,   // address that several outbound peers agree they see us at
     LOCAL_MANUAL, // address explicitly specified (-externalip=)
 
     LOCAL_MAX
@@ -144,7 +160,15 @@ public:
     bool fInbound;
     int64 nReleaseTime;
     int nStartingHeight;
+    int nKnownHeight;
+    bool fSyncNode;
+    uint64 nSendBytes;
+    uint64 nRecvBytes;
     int nMisbehavior;
+    double dPingTime;
+    double dMinPing;
+    double dPingWait;
+    std::string addrLocal;
 };
 
 class CNetMessage {
@@ -192,6 +216,8 @@ public:
     int64 nLastRecv;
     int64 nLastSendEmpty;
     int64 nTimeConnected;
+    uint64 nSendBytes;          // bytes sent to / received from this peer
+    uint64 nRecvBytes;
     int nHeaderStart;
     unsigned int nMessageStart;
     CAddress addr;
@@ -215,6 +241,10 @@ protected:
     static CCriticalSection cs_setBanned;
     int nMisbehavior;
 
+    // Network traffic totals over all peers since startup
+    static std::atomic<uint64> nTotalBytesRecv;
+    static std::atomic<uint64> nTotalBytesSent;
+
 public:
     int64 nReleaseTime;
     std::map<uint256, CRequestTracker> mapRequests;
@@ -222,7 +252,27 @@ public:
     uint256 hashContinue;
     CBlockIndex* pindexLastGetBlocksBegin;
     uint256 hashLastGetBlocksEnd;
+    int64 nLastGetBlocksTime;   // when we last sent this peer a getblocks request
+    // Sync look-ahead (see PushGetBlocksAfter in main.cpp): the last block of
+    // each batch this peer announced whose blocks we haven't finished
+    // processing, oldest first, and the block we last asked it to continue from
+    std::deque<uint256> vSyncBatchEnds;
+    uint256 hashPrefetchFrom;
+    void ResetBlockPrefetch() { vSyncBatchEnds.clear(); hashPrefetchFrom = 0; }
+    int nSyncStalls;            // stall watchdog firings in a row at the same height
+    int nSyncStallHeight;       // our height at the last firing
+    int64 nSyncAvoidUntil;      // don't pick this peer to sync from before this time
     int nStartingHeight;
+    int nKnownHeight;           // highest block height this peer is known to have:
+                                // its starting height, raised by blocks it sends or announces
+    std::atomic<bool> fStartSync; // picked as sync peer; SendMessages sends the first getblocks
+
+    // Ping time measurement
+    uint64 nPingNonceSent;      // nonce of the ping in flight, 0 if none
+    int64 nPingUsecStart;       // when the last ping was sent
+    int64 nPingUsecTime;        // last measured round trip
+    int64 nMinPingUsecTime;     // best measured round trip, 0 if none yet
+    std::atomic<bool> fPingQueued; // ping requested by the ping RPC
 
     // flood relay
     std::vector<CAddress> vAddrToSend;
@@ -246,6 +296,8 @@ public:
         nLastRecv = 0;
         nLastSendEmpty = GetTime();
         nTimeConnected = GetTime();
+        nSendBytes = 0;
+        nRecvBytes = 0;
         nHeaderStart = -1;
         nMessageStart = -1;
         addr = addrIn;
@@ -263,7 +315,19 @@ public:
         hashContinue = 0;
         pindexLastGetBlocksBegin = 0;
         hashLastGetBlocksEnd = 0;
+        nLastGetBlocksTime = 0;
+        hashPrefetchFrom = 0;
+        nSyncStalls = 0;
+        nSyncStallHeight = -1;
+        nSyncAvoidUntil = 0;
         nStartingHeight = -1;
+        nKnownHeight = -1;
+        fStartSync = false;
+        nPingNonceSent = 0;
+        nPingUsecStart = 0;
+        nPingUsecTime = 0;
+        nMinPingUsecTime = 0;
+        fPingQueued = false;
         fGetAddr = false;
         nMisbehavior = 0;
         hashCheckpointKnown = 0;
@@ -688,6 +752,14 @@ public:
     static bool IsBanned(CNetAddr ip);
     bool Misbehaving(int howmuch); // 1 == a little, 100 == a lot
     void copyStats(CNodeStats &stats);
+
+    static uint64 GetTotalBytesRecv() { return nTotalBytesRecv; }
+    static uint64 GetTotalBytesSent() { return nTotalBytesSent; }
+    static void RecordBytesRecv(uint64 bytes) { nTotalBytesRecv += bytes; }
+    static void RecordBytesSent(uint64 bytes) { nTotalBytesSent += bytes; }
+
+    /** Let the next PushGetBlocks through even if it repeats the last request */
+    void ForgetLastGetBlocks() { pindexLastGetBlocksBegin = NULL; hashLastGetBlocksEnd = ~uint256(0); }
 };
 
 

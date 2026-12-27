@@ -3,7 +3,8 @@ TARGET = Element-qt
 VERSION = 2.0.0.1
 INCLUDEPATH += src src/json src/qt
 DEFINES += QT_GUI BOOST_THREAD_USE_LIB BOOST_SPIRIT_THREADSAFE BOOST_THREAD_PROVIDES_GENERIC_SHARED_MUTEX_ON_WIN __NO_SYSTEM_INCLUDES __STDC_LIMIT_MACROS
-CONFIG += no_include_pwd static c++11
+CONFIG += no_include_pwd c++14
+win32:CONFIG += static
 QT += core gui xml network
 greaterThan(QT_MAJOR_VERSION, 4): QT += widgets
 
@@ -20,7 +21,10 @@ unix:!macx {
 }
 
 
-win32{
+# Windows: with USE_SYSTEM_DEPS=1 the libraries come from the compiler's own
+# folders (MSYS2, as the GitHub build does) or from the *_LIB_PATH variables;
+# otherwise from the fixed C:/deps folders below
+win32:!contains(USE_SYSTEM_DEPS, 1) {
     #uncomment the following section to enable building on windows:
     windows:LIBS += -lshlwapi
     LIBS += $$join(BOOST_LIB_PATH,,-L,) $$join(BDB_LIB_PATH,,-L,) $$join(OPENSSL_LIB_PATH,,-L,) $$join(QRENCODE_LIB_PATH,,-L,)
@@ -63,7 +67,9 @@ contains(RELEASE, 1) {
     # This can be enabled for Windows, when we switch to MinGW >= 4.4.x.
 }
 # for extra security on Windows: enable ASLR and DEP via GCC linker flags
-win32:QMAKE_LFLAGS *= -Wl,--large-address-aware -static
+win32:QMAKE_LFLAGS *= -Wl,--dynamicbase -Wl,--nxcompat -static -static-libgcc -static-libstdc++
+# 32-bit only: 64-bit programs can always use all memory
+win32:contains(QT_ARCH, i386):QMAKE_LFLAGS *= -Wl,--large-address-aware
 
 # use: qmake "USE_QRCODE=1"
 # libqrencode (http://fukuchi.org/works/qrencode/index.en.html) must be installed for support
@@ -219,6 +225,7 @@ HEADERS += src/qt/bitcoingui.h \
     src/allocators.h \
     src/ui_interface.h \
     src/qt/rpcconsole.h \
+    src/qt/trafficgraphwidget.h \
     src/version.h \
     src/netbase.h \
     src/ntp.h \
@@ -276,6 +283,7 @@ SOURCES += src/qt/bitcoin.cpp src/qt/bitcoingui.cpp \
     src/qt/qvaluecombobox.cpp \
     src/qt/resources.cpp \
     src/qt/rpcconsole.cpp \
+    src/qt/trafficgraphwidget.cpp \
     src/qt/scicon.cpp \
     src/qt/signverifymessagedialog.cpp \
     src/qt/sendcoinsdialog.cpp \
@@ -472,8 +480,12 @@ LIBS += $$join(BOOST_LIB_PATH,,-L,) $$join(BDB_LIB_PATH,,-L,) $$join(OPENSSL_LIB
 LIBS += -lssl -lcrypto -ldb_cxx$$BDB_LIB_SUFFIX
 # -lgdi32 has to happen after -lcrypto (see  #681)
 windows:LIBS += -lws2_32 -lshlwapi -lmswsock -lole32 -loleaut32 -luuid -lgdi32
-LIBS += -lboost_system$$BOOST_LIB_SUFFIX -lboost_filesystem$$BOOST_LIB_SUFFIX -lboost_program_options$$BOOST_LIB_SUFFIX -lboost_thread$$BOOST_THREAD_LIB_SUFFIX
-windows:LIBS += -lboost_chrono$$BOOST_LIB_SUFFIX -Wl,-Bstatic -lpthread
+# boost_system is header-only since Boost 1.69 (and the library was removed in 1.89)
+LIBS += -lboost_filesystem$$BOOST_LIB_SUFFIX -lboost_program_options$$BOOST_LIB_SUFFIX -lboost_thread$$BOOST_THREAD_LIB_SUFFIX
+LIBS += -lboost_chrono$$BOOST_LIB_SUFFIX
+windows:LIBS += -Wl,-Bstatic -lpthread
+# used by current OpenSSL; after -lcrypto
+windows:LIBS += -lcrypt32 -lbcrypt -lws2_32
 
 contains(RELEASE, 1) {
     !windows:!macx {

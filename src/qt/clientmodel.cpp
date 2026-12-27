@@ -8,8 +8,11 @@
 #include "main.h"
 #include "ui_interface.h"
 
+#include <boost/bind/bind.hpp>
 #include <QDateTime>
 #include <QTimer>
+
+using namespace boost::placeholders; // _1, _2... are no longer global in newer Boost
 
 static const int64 nClientStartupTime = GetTime();
 double GetPoSKernelPS(const CBlockIndex* blockindex = NULL);

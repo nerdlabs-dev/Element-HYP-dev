@@ -1,11 +1,15 @@
 #ifndef BITCOINGUI_H
 #define BITCOINGUI_H
 
+#include <deque>
+#include <utility>
+
 #include <QMainWindow>
 #include <QSystemTrayIcon>
 
 #include "util.h" // for uint64
 
+class QTimer;
 class AddressBookPage;
 class BlockBrowser;
 class ClientModel;
@@ -109,6 +113,8 @@ private:
     QAction *aboutQtAction;
     QAction *themeCustomAction;
     QAction *openRPCConsoleAction;
+    QAction *openPeersAction;
+    QAction *openTrafficAction;
 	QAction *blockAction;
 	QAction *blocksIconAction;
 	QAction *connectionIconAction;
@@ -179,7 +185,18 @@ public slots:
     void askFee(qint64 nFeeRequired, bool *payFee);
     void handleURI(QString strURI);
 
+private:
+    /** Time-left estimate while syncing: (ms timestamp, height) samples from
+        the last few minutes, the agreed peer height and the text shown */
+    QTimer *syncEstimateTimer;
+    std::deque<std::pair<qint64, int> > syncSamples;
+    int syncTargetHeight;
+    QString syncEstimateText;
+    QString syncRateText;
+
 private slots:
+    /** Recompute the time-left estimate (every few seconds, cheap) */
+    void updateSyncEstimate();
     /** Switch to overview (home) page */
     void gotoOverviewPage();
     /** Switch to history (transactions) page */

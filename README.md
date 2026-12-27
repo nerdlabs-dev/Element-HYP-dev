@@ -37,6 +37,16 @@ This video walkthrough is a full breakdown of how to properly make full use of t
 
 [![Element HYP video guide](https://element-hyp.com/guide_thumbnail.png)](https://youtu.be/hyVt8kBHs_o)
 
+Ready-made builds
+-------
+Every push is built for Linux (daemon and wallet) and Windows (wallet) by GitHub Actions. Open the latest run under the repository's **Actions** tab and download the files at the bottom of the page.
+
+Upgrading an existing data folder
+-------
+Block files now live in a `chain` folder inside the data folder, in 25 MB pieces. The first start moves your existing `blk0001.dat` (and any others) there; nothing is downloaded again. To go back to an older wallet, close Element and move the `blk*.dat` files from `chain` back up into the data folder first.
+
+As always, back up `wallet.dat` before running a new version.
+
 Build Instructions (Linux)
 -------
 **If definitely Ubuntu 18.04 LTS (non GUI):**<br><br>
@@ -44,7 +54,7 @@ Build Instructions (Linux)
 `sudo apt-get update`
 `sudo apt-get install build-essential libtool autotools-dev autoconf pkg-config libssl-dev libboost-all-dev libdb4.8-dev libdb4.8++-dev libminiupnpc-dev automake`
 
-### Else:
+### Ubuntu 22.04, 24.04 and other current systems:
 
 **Dependencies required for Element (HYP) with or without GUI:**<br><br>
 `sudo apt-get install build-essential libtool autotools-dev autoconf pkg-config libssl-dev libboost-all-dev libdb5.3-dev libdb5.3++-dev libminiupnpc-dev automake`<br><br>
@@ -55,7 +65,7 @@ Build Instructions (Linux)
 `./configure --with-incompatible-bdb --with-gui=no`
 
 **Configure with GUI:**<br><br>
-`sudo apt-get install libqt5gui5 libqt5core5a libqt5dbus5 qttools5-dev qttools5-dev-tools libprotobuf-dev protobuf-compiler libqrencode-dev`
+`sudo apt-get install qtbase5-dev qttools5-dev qttools5-dev-tools libprotobuf-dev protobuf-compiler libqrencode-dev`
 
 `./configure --with-incompatible-bdb --with-gui=qt5`
 

@@ -125,5 +125,22 @@ bool BIP38_Decrypt(std::string strPassphrase, std::string strEncryptedKey, uint2
     //xor the decryption with the derived half 1 for the final key
     privKey = temp1 ^ derivedHalf1;
 
-    return true;
+    // The encrypted key carries a hash of the address it belongs to. Check it:
+    // a wrong passphrase "decrypts" to a random key, which used to be accepted
+    // and imported. Every key is marked compressed when encrypted, whatever it
+    // really was, so if that address doesn't match, try the uncompressed one.
+    for (int i = 0; i < 2; i++)
+    {
+        bool fTryCompressed = (i == 0) ? fCompressed : !fCompressed;
+        CKey key;
+        if (!key.SetPrivKey_Raw(privKey, fTryCompressed))
+            return false;
+        std::string strHash = AddressToBip38Hash(CBitcoinAddress(key.GetPubKey().GetID()).ToString());
+        if (strHash == strAddressHash)
+        {
+            fCompressed = fTryCompressed;
+            return true;
+        }
+    }
+    return false;
 }

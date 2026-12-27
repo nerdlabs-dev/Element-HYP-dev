@@ -63,6 +63,7 @@ QT_MOC_CPP = \
   qt/moc_qvalidatedlineedit.cpp \
   qt/moc_qvaluecombobox.cpp \
   qt/moc_rpcconsole.cpp \
+  qt/moc_trafficgraphwidget.cpp \
   qt/moc_resources.cpp \
   qt/moc_sendcoinsdialog.cpp \
   qt/moc_sendcoinsentry.cpp \
@@ -124,6 +125,7 @@ BITCOIN_QT_H = \
   qt/qvalidatedlineedit.h \
   qt/qvaluecombobox.h \
   qt/rpcconsole.h \
+  qt/trafficgraphwidget.h \
   qt/resources.h \
   qt/scicon.h \
   qt/sendcoinsdialog.h \
@@ -212,6 +214,7 @@ BITCOIN_QT_CPP = \
   qt/qvalidatedlineedit.cpp \
   qt/qvaluecombobox.cpp \
   qt/rpcconsole.cpp \
+  qt/trafficgraphwidget.cpp \
   qt/resources.cpp \
   qt/scicon.cpp \
   qt/setvotesdialog.cpp \

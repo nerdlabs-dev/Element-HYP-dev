@@ -9,8 +9,11 @@
 #include "walletdb.h" // for BackupWallet
 #include "base58.h"
 
+#include <boost/bind/bind.hpp>
 #include <QSet>
 #include <QTimer>
+
+using namespace boost::placeholders; // _1, _2... are no longer global in newer Boost
 
 WalletModel::WalletModel(CWallet *wallet, OptionsModel *optionsModel, QObject *parent) :
     QObject(parent), wallet(wallet), optionsModel(optionsModel), addressTableModel(0),
@@ -481,7 +484,11 @@ WalletModel::UnlockContext::~UnlockContext()
 void WalletModel::UnlockContext::CopyFrom(const UnlockContext& rhs)
 {
     // Transfer context; old object no longer relocks wallet
-    *this = rhs;
+    // (member by member: "*this = rhs" calls the assignment operator, which
+    // calls this function again, without end)
+    wallet = rhs.wallet;
+    valid = rhs.valid;
+    relock = rhs.relock;
     rhs.relock = false;
 }
 
